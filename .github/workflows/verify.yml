@@ -19,10 +19,27 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Maude, Graphviz & prebuilt Tamarin 1.12.0
+      - name: Install Maude 3.5.1, Graphviz & prebuilt Tamarin 1.12.0
         run: |
           sudo apt-get update
-          sudo apt-get install -y maude graphviz curl
+          sudo apt-get install -y graphviz curl unzip jq
+          # Install official Maude 3.5.1 (Ubuntu 24.04's apt maude 3.2 is unsupported by Tamarin)
+          MAUDE_URL=$(curl -fsSL https://api.github.com/repos/maude-lang/Maude/releases/latest \
+            | jq -r '.assets[] | select(.name | test("linux.*x86_64.*\\.zip$"; "i")) | .browser_download_url' | head -n 1)
+          echo "Downloading Maude from: $MAUDE_URL"
+          curl -fSL "$MAUDE_URL" -o maude.zip
+          sudo mkdir -p /opt/maude
+          sudo unzip -o maude.zip -d /opt/maude
+          MAUDE_BIN=$(find /opt/maude -maxdepth 3 -type f \( -name 'maude' -o -name 'maude.linux64' -o -name 'maude.x86_64' \) | head -n 1)
+          if [ -z "$MAUDE_BIN" ]; then
+            MAUDE_BIN=$(find /opt/maude -maxdepth 3 -type f -name 'maude*' ! -name '*.maude' ! -name '*.txt' ! -name '*.md' ! -name '*.pdf' | head -n 1)
+          fi
+          sudo chmod +x "$MAUDE_BIN"
+          MAUDE_DIR=$(dirname "$MAUDE_BIN")
+          sudo ln -sf "$MAUDE_BIN" /usr/local/bin/maude
+          echo "MAUDE_LIB=$MAUDE_DIR" >> "$GITHUB_ENV"
+          maude --version
+          # Install prebuilt Tamarin 1.12.0
           curl -fSL https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz -o tamarin.tar.gz
           mkdir -p tamarin_extract
           tar -xzf tamarin.tar.gz -C tamarin_extract
@@ -32,15 +49,29 @@ jobs:
           tamarin-prover --version
       - name: Prove CW_TKDF_v35_MPCS.spthy
         run: |
-          set -o pipefail
           SPTHY=$(find . -maxdepth 4 -name 'CW_TKDF_v35_MPCS.spthy' | head -n 1)
           if [ -z "$SPTHY" ]; then
-            echo "ERROR: CW_TKDF_v35_MPCS.spthy not found. Repository contents:"
-            find . -maxdepth 4
+            echo "ERROR: CW_TKDF_v35_MPCS.spthy not found."
             exit 1
           fi
           cd "$(dirname "$SPTHY")"
-          tamarin-prover --prove CW_TKDF_v35_MPCS.spthy 2>&1 | tee "$GITHUB_WORKSPACE/log_1_tamarin.txt"
+          set +e
+          timeout 480s tamarin-prover --prove +RTS -N2 -RTS CW_TKDF_v35_MPCS.spthy > "$GITHUB_WORKSPACE/log_1_tamarin.txt" 2>&1
+          RC=$?
+          cat "$GITHUB_WORKSPACE/log_1_tamarin.txt"
+          if [ "$RC" -ne 0 ]; then
+            echo "" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
+            echo "=== Full --prove exited $RC; running per-lemma 45s diagnostic ===" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
+            LEMMAS=$(grep -E '^lemma ' CW_TKDF_v35_MPCS.spthy | awk '{print $2}' | sed 's/[:\[].*//')
+            for L in $LEMMAS; do
+              echo "--- Lemma: $L ---" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
+              timeout 45s tamarin-prover --prove="$L" +RTS -N2 -RTS CW_TKDF_v35_MPCS.spthy 2>&1 \
+                | grep -E "(verified|falsified|analysis incomplete|ERROR|warning:)" \
+                | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
+              echo "exit=${PIPESTATUS[0]}" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
+            done
+            exit "$RC"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -55,30 +86,47 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check HtE_SIV_CMT.ec and CW_HPRF_Sel.ec
         run: |
-          set -o pipefail
+          set +e
           OPAM_DIR=$(find /home /root /opt -maxdepth 3 -name ".opam" -type d 2>/dev/null | head -n 1)
           if [ -n "$OPAM_DIR" ]; then
             export HOME="$(dirname "$OPAM_DIR")"
             export OPAMROOT="$OPAM_DIR"
             export OPAMROOTISOK=1
-            eval "$(opam env --root="$OPAMROOT" --set-root)"
+            eval "$(opam env --root="$OPAMROOT" --set-root 2>/dev/null)"
           fi
-          EC_FILE=$(find . -maxdepth 4 -name 'HtE_SIV_CMT.ec' | head -n 1)
+          if ! command -v easycrypt >/dev/null 2>&1; then
+            EC_BIN=$(find / -maxdepth 6 -name "easycrypt" -type f -executable 2>/dev/null | head -n 1)
+            if [ -n "$EC_BIN" ]; then
+              export PATH="$(dirname "$EC_BIN"):$PATH"
+            fi
+          fi
+          EC_FILE=$(find . -maxdepth 4 -name 'HtE_SIV_CMT.ec' 2>/dev/null | head -n 1)
           if [ -z "$EC_FILE" ]; then
-            echo "ERROR: HtE_SIV_CMT.ec not found. Repository contents:"
-            find . -maxdepth 4
+            echo "ERROR: HtE_SIV_CMT.ec not found."
             exit 1
           fi
           cd "$(dirname "$EC_FILE")"
           {
             echo "--- OPAMROOT=$OPAMROOT | HOME=$HOME ---"
+            echo "--- which easycrypt ---"
+            command -v easycrypt || echo "easycrypt not on PATH"
             echo "--- easycrypt --version ---"
             easycrypt --version
             echo "--- Checking HtE_SIV_CMT.ec ---"
             easycrypt check HtE_SIV_CMT.ec
+            RC1=$?
+            echo "HtE_SIV_CMT.ec exit=$RC1"
             echo "--- Checking CW_HPRF_Sel.ec ---"
             easycrypt check CW_HPRF_Sel.ec
-          } 2>&1 | tee "$GITHUB_WORKSPACE/log_2_easycrypt.txt"
+            RC2=$?
+            echo "CW_HPRF_Sel.ec exit=$RC2"
+            echo "$RC1 $RC2" > /tmp/ec_rc
+          } > "$GITHUB_WORKSPACE/log_2_easycrypt.txt" 2>&1
+          cat "$GITHUB_WORKSPACE/log_2_easycrypt.txt"
+          read RC1 RC2 < /tmp/ec_rc
+          if [ "${RC1:-1}" -ne 0 ] || [ "${RC2:-1}" -ne 0 ]; then
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -94,8 +142,7 @@ jobs:
         run: |
           CARGO_FILE=$(find . -maxdepth 4 -name 'Cargo.toml' ! -path '*/fuzz/*' | head -n 1)
           if [ -z "$CARGO_FILE" ]; then
-            echo "ERROR: Cargo.toml not found. Repository contents:"
-            find . -maxdepth 4
+            echo "ERROR: Cargo.toml not found."
             exit 1
           fi
           echo "PROJ_DIR=$(dirname "$CARGO_FILE")" >> "$GITHUB_ENV"
@@ -140,8 +187,7 @@ jobs:
           set -o pipefail
           CARGO_FILE=$(find . -maxdepth 4 -name 'Cargo.toml' ! -path '*/fuzz/*' | head -n 1)
           if [ -z "$CARGO_FILE" ]; then
-            echo "ERROR: Cargo.toml not found. Repository contents:"
-            find . -maxdepth 4
+            echo "ERROR: Cargo.toml not found."
             exit 1
           fi
           cd "$(dirname "$CARGO_FILE")"
