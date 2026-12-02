@@ -66,6 +66,40 @@ restriction NoReplayWhileCached:
   "All R role ct cid1 cid2 #i #j. CacheInsert(R,role,ct,cid1) @ i & CacheInsert(R,role,ct,cid2) @ j & #i < #j
     ==> Ex #k. EvictCache(R,role,ct,cid1) @ k & #i < #k & #k < #j"
 
+// Component-focused proof heuristics for 3-way XOR secrecy lemmas
+tactic: struct_sec
+presort: s
+prio:
+  regex "KU\( ~s_struct"
+prio:
+  regex "KU\( prf\(~s_struct"
+prio:
+  regex "KU\( prf\(prf\(~s_struct"
+deprio:
+  regex "KU\( prf\(.*'K1'" | regex "KU\( prf\(.*'K2'" | regex "KU\( prf\(.*'ROOT-INIT'" | regex "KU\( prf\(.*'KEM-SS'" | regex "KU\( kemdec\(" | regex "KU\( sign\("
+
+tactic: kem1_sec
+presort: s
+prio:
+  regex "SendDualKEM\(" | regex "!KemPk\(" | regex "!StaticKem\("
+prio:
+  regex "KU\( ~r1" | regex "KU\( ~dk1"
+prio:
+  regex "KU\( prf\(~r1" | regex "KU\( prf\(prf\(~r1" | regex "KU\( prf\(.*'K1'"
+deprio:
+  regex "KU\( ~s_struct" | regex "KU\( prf\(~s_struct" | regex "KU\( prf\(prf\(~s_struct" | regex "KU\( prf\(.*'K2'" | regex "KU\( prf\(.*'0x22'" | regex "KU\( ~r2" | regex "KU\( ~dk2" | regex "KU\( prf\(~r2"
+
+tactic: kem2_sec
+presort: s
+prio:
+  regex "SendDualKEM\(" | regex "!KemPk\(" | regex "!StaticKem\("
+prio:
+  regex "KU\( ~r2" | regex "KU\( ~dk2"
+prio:
+  regex "KU\( prf\(~r2" | regex "KU\( prf\(prf\(~r2" | regex "KU\( prf\(.*'K2'"
+deprio:
+  regex "KU\( ~s_struct" | regex "KU\( prf\(~s_struct" | regex "KU\( prf\(prf\(~s_struct" | regex "KU\( prf\(.*'K1'" | regex "KU\( prf\(.*'0x21'" | regex "KU\( ~r1" | regex "KU\( ~dk1" | regex "KU\( prf\(~r1"
+
 // Sound [sources] lemma: handles verbatim honest tuple forwarding AND adversary-synthesized tuples
 lemma ct_origin [sources]:
   "All R ep ct1 ct2 #i. RecvCTs(R,ep,ct1,ct2) @ i
@@ -84,11 +118,21 @@ lemma Epoch_Revocation_Exec_Sanity: exists-trace
     & not(Ex #k1. RevKem1(R,en) @ k1) & not(Ex #d1. RevStaticDK1(R) @ d1) & not(Ex #k2. RevKem2(R,en) @ k2) & not(Ex #d2. RevStaticDK2(R) @ d2)"
 lemma DualKEM_NoSplice [reuse]:
   "All R I ep ts c1 c2 #i. AcceptDualKEM(R,I,ep,ts,c1,c2) @ i & not(Ex #r. RevSign(I) @ r) ==> Ex #j. SendDualKEM(I,R,ep,ts,c1,c2) @ j & #j < #i"
+
+lemma KEM1_Secrecy [reuse, heuristic={kem1_sec}]:
+  "All R I ep p k #i. RecvKey(R,I,ep,p,k) @ i & not(Ex #r. RevSign(I) @ r)
+    & not(Ex #k1. RevKem1(R,ep) @ k1) & not(Ex #d1. RevStaticDK1(R) @ d1)
+    ==> not(Ex #a. K(k) @ a)"
+lemma KEM2_Secrecy [reuse, heuristic={kem2_sec}]:
+  "All R I ep p k #i. RecvKey(R,I,ep,p,k) @ i & not(Ex #r. RevSign(I) @ r)
+    & not(Ex #k2. RevKem2(R,ep) @ k2) & not(Ex #d2. RevStaticDK2(R) @ d2)
+    ==> not(Ex #a. K(k) @ a)"
+
 lemma PCS_Healing:
   "All R I ep p k #rs #i. RevStruct(R) @ rs & #rs < #i & RecvKey(R,I,ep,p,k) @ i & not(Ex #r. RevSign(I) @ r)
     & not(Ex #k1. RevKem1(R,ep) @ k1) & not(Ex #d1. RevStaticDK1(R) @ d1) & not(Ex #k2. RevKem2(R,ep) @ k2) & not(Ex #d2. RevStaticDK2(R) @ d2)
     ==> not(Ex #a. K(k) @ a)"
-lemma Struct_Fallback_Secrecy:
+lemma Struct_Fallback_Secrecy [heuristic={struct_sec}]:
   "All R I ep p k #i. RecvKey(R,I,ep,p,k) @ i & not(Ex #rs. RevStruct(R) @ rs) & not(Ex D #dl. DelegateStruct(R,D,p) @ dl) ==> not(Ex #a. K(k) @ a)"
 lemma DualKEM_Hedge_Secrecy:
   "All R I ep p k #i. RecvKey(R,I,ep,p,k) @ i & not(Ex #r. RevSign(I) @ r)
