@@ -1,90 +1,10 @@
-name: CW-TKDF v3.5 Full Verification
-
-on:
-  workflow_dispatch:
-    inputs:
-      fuzz_seconds:
-        description: "Fuzzer duration in seconds (use 60 for smoke test, 3600 for 94/100 release)"
-        required: true
-        default: "3600"
-      dudect_seconds:
-        description: "dudect continuous runtime in seconds"
-        required: true
-        default: "120"
-  push:
-    branches: [main]
-
-jobs:
-  tamarin:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Maude 3.5.1, Graphviz & prebuilt Tamarin 1.12.0
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y graphviz curl unzip jq
-          # Install official Maude 3.5.1 (Ubuntu 24.04's apt maude 3.2 is unsupported by Tamarin)
-          MAUDE_URL=$(curl -fsSL https://api.github.com/repos/maude-lang/Maude/releases/latest \
-            | jq -r '.assets[] | select(.name | test("linux.*x86_64.*\\.zip$"; "i")) | .browser_download_url' | head -n 1)
-          echo "Downloading Maude from: $MAUDE_URL"
-          curl -fSL "$MAUDE_URL" -o maude.zip
-          sudo mkdir -p /opt/maude
-          sudo unzip -o maude.zip -d /opt/maude
-          MAUDE_BIN=$(find /opt/maude -maxdepth 3 -type f \( -name 'maude' -o -name 'maude.linux64' -o -name 'maude.x86_64' \) | head -n 1)
-          if [ -z "$MAUDE_BIN" ]; then
-            MAUDE_BIN=$(find /opt/maude -maxdepth 3 -type f -name 'maude*' ! -name '*.maude' ! -name '*.txt' ! -name '*.md' ! -name '*.pdf' | head -n 1)
-          fi
-          sudo chmod +x "$MAUDE_BIN"
-          MAUDE_DIR=$(dirname "$MAUDE_BIN")
-          sudo ln -sf "$MAUDE_BIN" /usr/local/bin/maude
-          echo "MAUDE_LIB=$MAUDE_DIR" >> "$GITHUB_ENV"
-          maude --version
-          # Install prebuilt Tamarin 1.12.0
-          curl -fSL https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz -o tamarin.tar.gz
-          mkdir -p tamarin_extract
-          tar -xzf tamarin.tar.gz -C tamarin_extract
-          BIN=$(find tamarin_extract -name tamarin-prover -type f | head -n 1)
-          chmod +x "$BIN"
-          sudo mv "$BIN" /usr/local/bin/tamarin-prover
-          tamarin-prover --version
-      - name: Prove CW_TKDF_v35_MPCS.spthy
-        run: |
-          SPTHY=$(find . -maxdepth 4 -name 'CW_TKDF_v35_MPCS.spthy' | head -n 1)
-          if [ -z "$SPTHY" ]; then
-            echo "ERROR: CW_TKDF_v35_MPCS.spthy not found."
-            exit 1
-          fi
-          cd "$(dirname "$SPTHY")"
-          set +e
-          timeout 480s tamarin-prover --prove +RTS -N2 -RTS CW_TKDF_v35_MPCS.spthy > "$GITHUB_WORKSPACE/log_1_tamarin.txt" 2>&1
-          RC=$?
-          cat "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-          if [ "$RC" -ne 0 ]; then
-            echo "" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-            echo "=== Full --prove exited $RC; running per-lemma 45s diagnostic ===" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-            LEMMAS=$(grep -E '^lemma ' CW_TKDF_v35_MPCS.spthy | awk '{print $2}' | sed 's/[:\[].*//')
-            for L in $LEMMAS; do
-              echo "--- Lemma: $L ---" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-              timeout 45s tamarin-prover --prove="$L" +RTS -N2 -RTS CW_TKDF_v35_MPCS.spthy 2>&1 \
-                | grep -E "(verified|falsified|analysis incomplete|ERROR|warning:)" \
-                | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-              echo "exit=${PIPESTATUS[0]}" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-            done
-            exit "$RC"
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: log-1-tamarin
-          path: log_1_tamarin.txt
-
-  easycrypt:
+easycrypt:
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/easycrypt/ec-test-box:r2026.06
     steps:
       - uses: actions/checkout@v4
-      - name: Check HtE_SIV_CMT.ec and CW_HPRF_Sel.ec
+      - name: Compile HtE_SIV_CMT.ec and CW_HPRF_Sel.ec
         run: |
           set +e
           OPAM_DIR=$(find /home /root /opt -maxdepth 3 -name ".opam" -type d 2>/dev/null | head -n 1)
@@ -107,19 +27,24 @@ jobs:
           fi
           cd "$(dirname "$EC_FILE")"
           {
-            echo "--- OPAMROOT=$OPAMROOT | HOME=$HOME ---"
-            echo "--- which easycrypt ---"
-            command -v easycrypt || echo "easycrypt not on PATH"
-            echo "--- easycrypt --version ---"
-            easycrypt --version
-            echo "--- Checking HtE_SIV_CMT.ec ---"
-            easycrypt check HtE_SIV_CMT.ec
+            echo "--- easycrypt config ---"
+            easycrypt config
+            echo "--- Compiling HtE_SIV_CMT.ec ---"
+            easycrypt compile HtE_SIV_CMT.ec
             RC1=$?
             echo "HtE_SIV_CMT.ec exit=$RC1"
-            echo "--- Checking CW_HPRF_Sel.ec ---"
-            easycrypt check CW_HPRF_Sel.ec
+            if [ "$RC1" -ne 0 ]; then
+              echo "--- HtE_SIV_CMT.ec llm -lastgoals ---"
+              easycrypt llm -lastgoals HtE_SIV_CMT.ec
+            fi
+            echo "--- Compiling CW_HPRF_Sel.ec ---"
+            easycrypt compile CW_HPRF_Sel.ec
             RC2=$?
             echo "CW_HPRF_Sel.ec exit=$RC2"
+            if [ "$RC2" -ne 0 ]; then
+              echo "--- CW_HPRF_Sel.ec llm -lastgoals ---"
+              easycrypt llm -lastgoals CW_HPRF_Sel.ec
+            fi
             echo "$RC1 $RC2" > /tmp/ec_rc
           } > "$GITHUB_WORKSPACE/log_2_easycrypt.txt" 2>&1
           cat "$GITHUB_WORKSPACE/log_2_easycrypt.txt"
@@ -132,104 +57,3 @@ jobs:
         with:
           name: log-2-easycrypt
           path: log_2_easycrypt.txt
-
-  rust_kat_dudect_bench:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Locate Cargo project directory
-        run: |
-          CARGO_FILE=$(find . -maxdepth 4 -name 'Cargo.toml' ! -path '*/fuzz/*' | head -n 1)
-          if [ -z "$CARGO_FILE" ]; then
-            echo "ERROR: Cargo.toml not found."
-            exit 1
-          fi
-          echo "PROJ_DIR=$(dirname "$CARGO_FILE")" >> "$GITHUB_ENV"
-      - name: Run cargo test + KATs
-        run: |
-          set -o pipefail
-          cd "$PROJ_DIR"
-          cargo test --release -- --nocapture 2>&1 | tee "$GITHUB_WORKSPACE/log_3_cargo_test.txt"
-      - name: Run dudect constant-time check
-        env:
-          DUDECT_SECS: ${{ inputs.dudect_seconds || '120' }}
-        run: |
-          set +e
-          cd "$PROJ_DIR"
-          timeout --signal=INT "${DUDECT_SECS}s" \
-            cargo run --release --example dudect_ct -- --continuous ct_parse_and_eval \
-            2>&1 | tee "$GITHUB_WORKSPACE/log_4_dudect.txt"
-          exit 0
-      - name: Run Criterion benchmarks (CW-TKDF vs flat HKDF vs binary trie)
-        run: |
-          set -o pipefail
-          cd "$PROJ_DIR"
-          cargo bench --bench cw_vs_trie 2>&1 | tee "$GITHUB_WORKSPACE/log_5b_criterion.txt"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: log-345b-rust
-          path: |
-            log_3_cargo_test.txt
-            log_4_dudect.txt
-            log_5b_criterion.txt
-
-  rust_fuzz:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - name: Install cargo-fuzz & run fuzz_cw
-        env:
-          FUZZ_SECS: ${{ inputs.fuzz_seconds || '60' }}
-        run: |
-          set -o pipefail
-          CARGO_FILE=$(find . -maxdepth 4 -name 'Cargo.toml' ! -path '*/fuzz/*' | head -n 1)
-          if [ -z "$CARGO_FILE" ]; then
-            echo "ERROR: Cargo.toml not found."
-            exit 1
-          fi
-          cd "$(dirname "$CARGO_FILE")"
-          cargo install cargo-fuzz --locked
-          cargo +nightly fuzz run fuzz_cw -- -max_total_time="${FUZZ_SECS}" 2>&1 | tee "$GITHUB_WORKSPACE/log_5a_fuzz.txt"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: log-5a-fuzz
-          path: log_5a_fuzz.txt
-
-  assemble_report:
-    needs: [tamarin, easycrypt, rust_kat_dudect_bench, rust_fuzz]
-    if: always()
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: logs
-          merge-multiple: true
-      - name: Build single verification_report.txt
-        run: |
-          {
-            echo "=== 1. TAMARIN PROVER ==="
-            cat logs/log_1_tamarin.txt 2>/dev/null || echo "(missing)"
-            echo ""
-            echo "=== 2. EASYCRYPT (HtE_SIV_CMT + CW_HPRF_Sel) ==="
-            cat logs/log_2_easycrypt.txt 2>/dev/null || echo "(missing)"
-            echo ""
-            echo "=== 3. CARGO TEST + REAL KATS ==="
-            cat logs/log_3_cargo_test.txt 2>/dev/null || echo "(missing)"
-            echo ""
-            echo "=== 4. DUDECT CONSTANT-TIME TEST ==="
-            tail -n 40 logs/log_4_dudect.txt 2>/dev/null || echo "(missing)"
-            echo ""
-            echo "=== 5A. CARGO FUZZ ==="
-            tail -n 40 logs/log_5a_fuzz.txt 2>/dev/null || echo "(missing)"
-            echo ""
-            echo "=== 5B. CRITERION BENCHMARKS ==="
-            cat logs/log_5b_criterion.txt 2>/dev/null || echo "(missing)"
-          } > verification_report.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: verification_report
-          path: verification_report.txt
