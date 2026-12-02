@@ -1,0 +1,153 @@
+name: CW-TKDF v3.5 Full Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Fuzzer duration in seconds (use 60 for smoke test, 3600 for 94/100 release)"
+        required: true
+        default: "3600"
+      dudect_seconds:
+        description: "dudect continuous runtime in seconds"
+        required: true
+        default: "120"
+  push:
+    branches: [main]
+
+jobs:
+  tamarin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Maude, Graphviz & prebuilt Tamarin 1.12.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y maude graphviz curl
+          curl -fSL https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz -o tamarin.tar.gz
+          mkdir -p tamarin_extract
+          tar -xzf tamarin.tar.gz -C tamarin_extract
+          BIN=$(find tamarin_extract -name tamarin-prover -type f | head -n 1)
+          chmod +x "$BIN"
+          sudo mv "$BIN" /usr/local/bin/tamarin-prover
+          tamarin-prover --version
+      - name: Prove CW_TKDF_v35_MPCS.spthy
+        run: |
+          set -o pipefail
+          tamarin-prover --prove CW_TKDF_v35_MPCS.spthy 2>&1 | tee log_1_tamarin.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-1-tamarin
+          path: log_1_tamarin.txt
+
+  easycrypt:
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/easycrypt/ec-test-box:r2026.06
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check HtE_SIV_CMT.ec and CW_HPRF_Sel.ec
+        run: |
+          set -o pipefail
+          if command -v easycrypt >/dev/null 2>&1; then
+            EC="easycrypt"
+          else
+            EC="opam exec -- easycrypt"
+          fi
+          {
+            echo "--- easycrypt --version ---"
+            $EC --version
+            echo "--- Checking HtE_SIV_CMT.ec ---"
+            $EC check HtE_SIV_CMT.ec
+            echo "--- Checking CW_HPRF_Sel.ec ---"
+            $EC check CW_HPRF_Sel.ec
+          } 2>&1 | tee log_2_easycrypt.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-2-easycrypt
+          path: log_2_easycrypt.txt
+
+  rust_kat_dudect_bench:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run cargo test + KATs
+        run: |
+          set -o pipefail
+          cargo test --release -- --nocapture 2>&1 | tee log_3_cargo_test.txt
+      - name: Run dudect constant-time check
+        env:
+          DUDECT_SECS: ${{ inputs.dudect_seconds || '120' }}
+        run: |
+          set +e
+          timeout --signal=INT "${DUDECT_SECS}s" \
+            cargo run --release --example dudect_ct -- --continuous ct_parse_and_eval \
+            2>&1 | tee log_4_dudect.txt
+          exit 0
+      - name: Run Criterion benchmarks (CW-TKDF vs flat HKDF vs binary trie)
+        run: |
+          set -o pipefail
+          cargo bench --bench cw_vs_trie 2>&1 | tee log_5b_criterion.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-345b-rust
+          path: |
+            log_3_cargo_test.txt
+            log_4_dudect.txt
+            log_5b_criterion.txt
+
+  rust_fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz & run fuzz_cw
+        env:
+          FUZZ_SECS: ${{ inputs.fuzz_seconds || '60' }}
+        run: |
+          set -o pipefail
+          cargo install cargo-fuzz --locked
+          cargo +nightly fuzz run fuzz_cw -- -max_total_time="${FUZZ_SECS}" 2>&1 | tee log_5a_fuzz.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-5a-fuzz
+          path: log_5a_fuzz.txt
+
+  assemble_report:
+    needs: [tamarin, easycrypt, rust_kat_dudect_bench, rust_fuzz]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: logs
+          merge-multiple: true
+      - name: Build single verification_report.txt
+        run: |
+          {
+            echo "=== 1. TAMARIN PROVER ==="
+            cat logs/log_1_tamarin.txt 2>/dev/null || echo "(missing)"
+            echo ""
+            echo "=== 2. EASYCRYPT (HtE_SIV_CMT + CW_HPRF_Sel) ==="
+            cat logs/log_2_easycrypt.txt 2>/dev/null || echo "(missing)"
+            echo ""
+            echo "=== 3. CARGO TEST + REAL KATS ==="
+            cat logs/log_3_cargo_test.txt 2>/dev/null || echo "(missing)"
+            echo ""
+            echo "=== 4. DUDECT CONSTANT-TIME TEST ==="
+            tail -n 40 logs/log_4_dudect.txt 2>/dev/null || echo "(missing)"
+            echo ""
+            echo "=== 5A. CARGO FUZZ ==="
+            tail -n 40 logs/log_5a_fuzz.txt 2>/dev/null || echo "(missing)"
+            echo ""
+            echo "=== 5B. CRITERION BENCHMARKS ==="
+            cat logs/log_5b_criterion.txt 2>/dev/null || echo "(missing)"
+          } > verification_report.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verification_report
+          path: verification_report.txt
