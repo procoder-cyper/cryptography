@@ -1,0 +1,112 @@
+theory CW_TKDF_v35_MPCS
+begin
+builtins: hashing, signing, xor
+functions: prf/2, kempk/1, kemenc/2, kemdec/2
+equations: kemdec(kemenc(r, kempk(sk)), sk) = r
+
+rule Reg_SignKey:   [ Fr(~sk) ] --[ Once(<'SignKey',$A>) ]-> [ !Ltk($A,~sk), !Pk($A,pk(~sk)), Out(pk(~sk)) ]
+rule Reg_StaticKEM: [ Fr(~dk1), Fr(~dk2) ] --[ Once(<'StaticKEM',$R>), RegDK($R,~dk1,~dk2) ]->
+  [ !StaticKem($R,~dk1,~dk2), !KemPk($R,kempk(~dk1),kempk(~dk2)), Out(<kempk(~dk1),kempk(~dk2)>) ]
+rule Init_Struct:   [ Fr(~s_struct) ] --[ Once(<'Struct',$R>) ]-> [ !StructRoot($Org,$R,~s_struct) ]
+
+rule Init_Epoch_DualKEM:
+  let
+    ct1  = kemenc(~r1, pk1)
+    ct2  = kemenc(~r2, pk2)
+    tid1 = h(<'TID','0x21',pk1,ct1,~n1,~ts>)
+    tid2 = h(<'TID','0x22',pk2,ct2,~n2,~ts>)
+    sig  = sign(<'KEM-AUTH',$I,$R,$ep,~ts,'0x21',tid1,ct1,~n1,'0x22',tid2,ct2,~n2>, ~skI)
+  in
+  [ !Ltk($I,~skI), !KemPk($R,pk1,pk2), Fr(~r1), Fr(~r2), Fr(~n1), Fr(~n2), Fr(~ts) ]
+  --[ SendDualKEM($I,$R,$ep,~ts,ct1,ct2) ]->
+  [ Out(<$I,$R,$ep,~ts,ct1,~n1,ct2,~n2,sig>), !SeenTs($R,~ts) ]
+
+// Sec. 7.3 faithful: ss1/ss2 derived via combiner and immediately zeroized after deriving epoch-bound i0_1/i0_2.
+rule Recv_Epoch_DualKEM:
+  let
+    pk1  = kempk(~dk1)
+    pk2  = kempk(~dk2)
+    ss1  = prf(kemdec(ct1, ~dk1), <'KEM-SS', pk1, ct1>)
+    ss2  = prf(kemdec(ct2, ~dk2), <'KEM-SS', pk2, ct2>)
+    tid1 = h(<'TID','0x21',pk1,ct1,n1,ts>)
+    tid2 = h(<'TID','0x22',pk2,ct2,n2,ts>)
+    i0_1 = prf(ss1, <'ROOT-INIT', tid1, $ep>)
+    i0_2 = prf(ss2, <'ROOT-INIT', tid2, $ep>)
+    ks   = prf(prf(~s_struct, <'STRUCT-NODE',$p>), <'MSG',$ep,tid1,tid2>)
+    kk1  = prf(i0_1, <'K1',tid1,$ep,$p>)
+    kk2  = prf(i0_2, <'K2',tid2,$ep,$p>)
+    keff = ks XOR (kk1 XOR kk2)
+  in
+  [ In(<$I,$R,$ep,ts,ct1,n1,ct2,n2,sig>), !Pk($I,pkI), !StaticKem($R,~dk1,~dk2),
+    !StructRoot($Org,$R,~s_struct), Fr(~cid1), Fr(~cid2) ]
+  --[ Eq(verify(sig,<'KEM-AUTH',$I,$R,$ep,ts,'0x21',tid1,ct1,n1,'0x22',tid2,ct2,n2>,pkI), true),
+      RecvCTs($R,$ep,ct1,ct2),
+      CheckFresh($R,ts), CacheInsert($R,'0x21',ct1,~cid1), CacheInsert($R,'0x22',ct2,~cid2),
+      AcceptDualKEM($R,$I,$ep,ts,ct1,ct2), RecvKey($R,$I,$ep,$p,keff) ]->
+  [ Cache($R,'0x21',ct1,ts,~cid1), Cache($R,'0x22',ct2,ts,~cid2), !SeenTs($R,ts),
+    !EpochKEM1($R,$ep,i0_1), !EpochKEM2($R,$ep,i0_2) ]
+
+rule Adv_Time:               [ In(ts) ] --> [ !SeenTs($R,ts) ]
+rule Window_Expire_DeltaMax: [ !SeenTs($R,ts) ] --[ FreshExpired($R,ts) ]-> [ !FreshExpired($R,ts) ]
+rule Window_Reach_Retention: [ !FreshExpired($R,ts) ] --[ RetentionElapsed($R,ts) ]-> [ !CanEvict($R,ts) ]
+rule Evict_Cache_Entry:      [ Cache($R,role,ct,ts,cid), !CanEvict($R,ts) ] --[ EvictCache($R,role,ct,cid) ]-> [ ]
+
+rule Leak_StructCap: [ !StructRoot($Org,$R,~s) ] --[ DelegateStruct($R,$D,$p) ]-> [ Out(prf(~s,<'STRUCT-NODE',$p>)) ]
+rule Comp_Struct:    [ !StructRoot($Org,$R,~s) ] --[ RevStruct($R) ]-> [ Out(~s) ]
+rule Comp_EpochKEM1: [ !EpochKEM1($R,$ep,i0_1) ] --[ RevKem1($R,$ep) ]-> [ Out(i0_1) ]
+rule Comp_EpochKEM2: [ !EpochKEM2($R,$ep,i0_2) ] --[ RevKem2($R,$ep) ]-> [ Out(i0_2) ]
+rule Comp_StaticDK1: [ !StaticKem($R,~dk1,~dk2) ] --[ RevStaticDK1($R) ]-> [ Out(~dk1) ]
+rule Comp_StaticDK2: [ !StaticKem($R,~dk1,~dk2) ] --[ RevStaticDK2($R) ]-> [ Out(~dk2) ]
+rule Comp_SignKey:   [ !Ltk($A,~sk) ] --[ RevSign($A) ]-> [ Out(~sk) ]
+
+restriction Equality:   "All x y #i. Eq(x,y) @ i ==> x = y"
+restriction UniqueOnce: "All x #i #j. Once(x) @ i & Once(x) @ j ==> #i = #j"
+restriction FreshCheck: "All R ts #i. CheckFresh(R,ts) @ i ==> not(Ex #e. FreshExpired(R,ts) @ e & #e < #i)"
+restriction NoReplayWhileCached:
+  "All R role ct cid1 cid2 #i #j. CacheInsert(R,role,ct,cid1) @ i & CacheInsert(R,role,ct,cid2) @ j & #i < #j
+    ==> Ex #k. EvictCache(R,role,ct,cid1) @ k & #i < #k & #k < #j"
+
+// Sound [sources] lemma: handles verbatim honest tuple forwarding AND adversary-synthesized tuples
+lemma ct_origin [sources]:
+  "All R ep ct1 ct2 #i. RecvCTs(R,ep,ct1,ct2) @ i
+    ==> ( (Ex I R0 ep0 ts0 c20 #j. SendDualKEM(I,R0,ep0,ts0,ct1,c20) @ j & #j < #i) | (Ex #j. KU(ct1) @ j & #j < #i) )
+      & ( (Ex I R0 ep0 ts0 c10 #j. SendDualKEM(I,R0,ep0,ts0,c10,ct2) @ j & #j < #i) | (Ex #j. KU(ct2) @ j & #j < #i) )"
+
+lemma Exec_Sanity: exists-trace
+  "Ex R I ep p k #i. RecvKey(R,I,ep,p,k) @ i & not(Ex #r. RevSign(I) @ r) & not(Ex #k1. RevKem1(R,ep) @ k1) & not(Ex #k2. RevKem2(R,ep) @ k2)"
+lemma PCS_Exec_Sanity: exists-trace
+  "Ex R I eo en p k #r1 #r2 #r3 #i. RevStruct(R) @ r1 & RevKem1(R,eo) @ r2 & RevKem2(R,eo) @ r3
+    & RecvKey(R,I,en,p,k) @ i & not(eo = en) & #r1 < #i & #r2 < #i & #r3 < #i & not(Ex #rs. RevSign(I) @ rs)
+    & not(Ex #k1. RevKem1(R,en) @ k1) & not(Ex #d1. RevStaticDK1(R) @ d1) & not(Ex #k2. RevKem2(R,en) @ k2) & not(Ex #d2. RevStaticDK2(R) @ d2)"
+lemma Epoch_Revocation_Exec_Sanity: exists-trace
+  "Ex R I D eo en p k #d #k1o #k2o #i. DelegateStruct(R,D,p) @ d & RevKem1(R,eo) @ k1o & RevKem2(R,eo) @ k2o
+    & RecvKey(R,I,en,p,k) @ i & not(eo = en) & #d < #i & #k1o < #i & #k2o < #i & not(Ex #rs. RevSign(I) @ rs)
+    & not(Ex #k1. RevKem1(R,en) @ k1) & not(Ex #d1. RevStaticDK1(R) @ d1) & not(Ex #k2. RevKem2(R,en) @ k2) & not(Ex #d2. RevStaticDK2(R) @ d2)"
+lemma DualKEM_NoSplice [reuse]:
+  "All R I ep ts c1 c2 #i. AcceptDualKEM(R,I,ep,ts,c1,c2) @ i & not(Ex #r. RevSign(I) @ r) ==> Ex #j. SendDualKEM(I,R,ep,ts,c1,c2) @ j & #j < #i"
+lemma PCS_Healing:
+  "All R I ep p k #rs #i. RevStruct(R) @ rs & #rs < #i & RecvKey(R,I,ep,p,k) @ i & not(Ex #r. RevSign(I) @ r)
+    & not(Ex #k1. RevKem1(R,ep) @ k1) & not(Ex #d1. RevStaticDK1(R) @ d1) & not(Ex #k2. RevKem2(R,ep) @ k2) & not(Ex #d2. RevStaticDK2(R) @ d2)
+    ==> not(Ex #a. K(k) @ a)"
+lemma Struct_Fallback_Secrecy:
+  "All R I ep p k #i. RecvKey(R,I,ep,p,k) @ i & not(Ex #rs. RevStruct(R) @ rs) & not(Ex D #dl. DelegateStruct(R,D,p) @ dl) ==> not(Ex #a. K(k) @ a)"
+lemma DualKEM_Hedge_Secrecy:
+  "All R I ep p k #i. RecvKey(R,I,ep,p,k) @ i & not(Ex #r. RevSign(I) @ r)
+    & (((Ex #b1. RevKem1(R,ep) @ b1) & not(Ex #k2. RevKem2(R,ep) @ k2) & not(Ex #d2. RevStaticDK2(R) @ d2))
+     | ((Ex #b2. RevKem2(R,ep) @ b2) & not(Ex #k1. RevKem1(R,ep) @ k1) & not(Ex #d1. RevStaticDK1(R) @ d1)))
+    ==> not(Ex #a. K(k) @ a)"
+lemma Epoch_Revocation:
+  "All R I D eo ep p k #d #k1o #k2o #i. DelegateStruct(R,D,p) @ d & RevKem1(R,eo) @ k1o & RevKem2(R,eo) @ k2o
+    & not(eo = ep) & RecvKey(R,I,ep,p,k) @ i & not(Ex #r. RevSign(I) @ r)
+    & ((not(Ex #k1. RevKem1(R,ep) @ k1) & not(Ex #d1. RevStaticDK1(R) @ d1))
+     | (not(Ex #k2. RevKem2(R,ep) @ k2) & not(Ex #d2. RevStaticDK2(R) @ d2))) ==> not(Ex #a. K(k) @ a)"
+lemma Static_KEM_Replay_Immunity:
+  "All R I1 I2 e1 e2 t1 t2 c1 c2 #i #j. AcceptDualKEM(R,I1,e1,t1,c1,c2) @ i & AcceptDualKEM(R,I2,e2,t2,c1,c2) @ j
+    & not(Ex #r1. RevSign(I1) @ r1) & not(Ex #r2. RevSign(I2) @ r2) ==> #i = #j"
+lemma Single_KEM1_Replay_Immunity:
+  "All R I1 I2 e1 e2 t1 t2 c1 c2a c2b #i #j. AcceptDualKEM(R,I1,e1,t1,c1,c2a) @ i & AcceptDualKEM(R,I2,e2,t2,c1,c2b) @ j
+    & not(Ex #r1. RevSign(I1) @ r1) & not(Ex #r2. RevSign(I2) @ r2) ==> #i = #j"
+lemma Single_KEM2_Replay_Immunity:
+  "All R I1 I2 e1 e2 t1 t2 c1a c1b c2 #i #j. AcceptDualKEM(R,I1,e1,t1,c1a,c2) @ i & AcceptDualKEM(R,I2,e2,t2,c1b,c2) @ j
+    & not(Ex #r1. RevSign(I1) @ r1) & not(Ex #r2. RevSign(I2) @ r2) ==> #i = #j"
+end

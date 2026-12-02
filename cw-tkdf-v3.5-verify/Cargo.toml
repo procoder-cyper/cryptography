@@ -1,0 +1,20 @@
+[package]
+name = "cw-tkdf"
+version = "3.5.0"
+edition = "2021"
+description = "CW-TKDF v3.5 (VERSION=0x0304): Calkin-Wilf Tree-Based Hierarchical Key Derivation"
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+hmac = "0.12"
+sha2 = "0.10"
+tiny-keccak = { version = "2.0", features = ["kmac", "sha3"] }
+aes-gcm-siv = "0.11"
+criterion = { version = "0.5", features = ["html_reports"] }
+dudect-bencher = "0.6"
+
+[[bench]]
+name = "cw_vs_trie"
+harness = false
