@@ -112,8 +112,8 @@ section Theorem1_Proofs.
     Pr[ Chain_Step_Ideal.run(e0) @ &m : P res ] = Pr[ Chain_Step_Ideal_Wrap.run(e0) @ &m : P res ].
   proof.
     byequiv => //; proc; inline *.
-    rcondt{2} 3; [ auto => />; smt(emptyE) | ].
-    rcondt{2} 7; [ auto => /> y _; smt(disj_ce get_setE emptyE mem_dom) | auto => /> ].
+    rcondt{2} ^if; [ auto => />; smt(emptyE) | ].
+    rcondt{2} ^if; [ auto => /> y _; smt(disj_ce get_setE emptyE mem_dom) | auto => /> ].
   qed.
 
   lemma Tree_Expand_Real_Eq (e0 : epoch) (p0 : path) &m (P : seed32 * seed32 * seed32 -> bool) :
@@ -124,9 +124,9 @@ section Theorem1_Proofs.
     Pr[ Tree_Expand_Ideal.run(e0, p0) @ &m : P res ] = Pr[ Tree_Expand_Ideal_Wrap.run(e0, p0) @ &m : P res ].
   proof.
     byequiv => //; proc; inline *.
-    rcondt{2} 3; [ auto => />; smt(emptyE) | ].
-    rcondt{2} 7; [ auto => /> y1 _; smt(disj_lr get_setE emptyE mem_dom) | ].
-    rcondt{2} 11; [ auto => /> y1 _ y2 _; smt(disj_cb disj_lr get_setE emptyE mem_dom) | auto => /> ].
+    rcondt{2} ^if; [ auto => />; smt(emptyE) | ].
+    rcondt{2} ^if; [ auto => /> y1 _; smt(disj_lr get_setE emptyE mem_dom) | ].
+    rcondt{2} ^if; [ auto => /> y1 _ y2 _; smt(disj_cb disj_lr get_setE emptyE mem_dom) | auto => /> ].
   qed.
 
   declare module A <: Sel_Adv{-H2_UnifBase, -MuPRF_Node_Real, -MuPRF_Node_Ideal, -MuPRF_Msg_Real, -MuPRF_Msg_Ideal}.
@@ -144,8 +144,8 @@ section Theorem1_Proofs.
   proof.
     byequiv => //; proc; inline *; wp.
     call (_: forall e p s, MuPRF_Node_Ideal.m{1}.[(e, p, enc_nkey e s p)] = MuPRF_Msg_Real.ks{2}.[(e, p, s)]).
-    - proc; inline *; if; [ smt(mem_dom) | auto => /> &1 &2 h hnot y _; smt(enc_nkey_inj get_setE mem_dom) | auto => /> &1 &2 h hin; smt(mem_dom) ].
-    - auto => />; smt(emptyE).
+- proc; inline *; if; [ smt(mem_dom) | auto => /> &1 &2 h hnot y _; smt(enc_nkey_inj get_setE mem_dom) | auto => /> &1 &2 h hin; smt(mem_dom) ].
+- auto => />; smt(emptyE).
   qed.
 
   lemma Hop_H4_Ideal &m :
