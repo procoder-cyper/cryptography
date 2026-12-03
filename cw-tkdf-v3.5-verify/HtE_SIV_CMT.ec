@@ -97,4 +97,343 @@ section CMT4_Proof.
     Pr[CMT4_Exp(A).main() @ &m : res] <= Pr[Red_CMT4_Hedge(A).run_kmac() @ &m : is_coll prf_kmac res.`1 res.`2].
   proof.
     byequiv (_: ={glob A} ==> res{1} => is_coll prf_kmac res{2}.`1 res{2}.`2) => //; proc; inline *; wp; call (_: true);
-    skip => /> [[k1 n1 a1 m1
+    skip => /> [[k1 n1 a1 m1] [k2 n2 a2 m2] [c ts t1 t2]];
+    rewrite /cmt4_win /hedge_dec /is_coll /hedge_t2 /hedge_p2 /hedge_l2 /=; smt(enc_hte_inj enc_rtcp_inj).
+  qed.
+end section CMT4_Proof.
+
+(* ===== 2. Adversary-Facing Oracles vs. Game-Internal init() ===== *)
+module type MRAE_Oracles = {
+  proc enc(n:nonce12, a:ad, m:msg) : ctxt * tag16 * key32
+  proc dec(n:nonce12, a:ad, ct:ctxt * tag16 * key32) : msg option
+}.
+module type MRAE_Adv (O : MRAE_Oracles) = { proc distinguish() : bool }.
+
+module type PRF_O = { proc f(x:bits) : key32 }.
+module type PRF_Adv (O : PRF_O) = { proc distinguish() : bool }.
+module PRF_Real = {
+  var k : key32
+  proc init() : unit = { k <$ dkey; }
+  proc f(x:bits) : key32 = { return prf_sha2 k x; }
+}.
+module PRF_Ideal = {
+  var m : (bits, key32) fmap
+  proc init() : unit = { m <- empty; }
+  proc f(x:bits) : key32 = {
+    var y : key32;
+    if (x \notin m) { y <$ dkey; m.[x] <- y; } else { y <- oget m.[x]; }
+    return y;
+  }
+}.
+module PRF_Exp_Real  (A : PRF_Adv) = { proc main() : bool = { var b:bool; PRF_Real.init();  b <@ A(PRF_Real).distinguish();  return b; } }.
+module PRF_Exp_Ideal (A : PRF_Adv) = { proc main() : bool = { var b:bool; PRF_Ideal.init(); b <@ A(PRF_Ideal).distinguish(); return b; } }.
+
+module type MuPRF_O = { proc f(u:nonce12 * ad, x:bits) : key32 }.
+module type MuPRF_Adv (O : MuPRF_O) = { proc distinguish() : bool }.
+module MuPRF_Real = {
+  var ks : (nonce12 * ad, key32) fmap
+  proc init() : unit = { ks <- empty; }
+  proc f(u:nonce12 * ad, x:bits) : key32 = {
+    var k : key32;
+    if (u \notin ks) { k <$ dkey; ks.[u] <- k; } else { k <- oget ks.[u]; }
+    return prf_sha2 k x;
+  }
+}.
+module MuPRF_Ideal = {
+  var m : (nonce12 * ad * bits, key32) fmap
+  proc init() : unit = { m <- empty; }
+  proc f(u:nonce12 * ad, x:bits) : key32 = {
+    var y : key32;
+    if ((u.`1, u.`2, x) \notin m) { y <$ dkey; m.[(u.`1, u.`2, x)] <- y; } else { y <- oget m.[(u.`1, u.`2, x)]; }
+    return y;
+  }
+}.
+module MuPRF_Exp_Real  (A : MuPRF_Adv) = { proc main() : bool = { var b:bool; MuPRF_Real.init();  b <@ A(MuPRF_Real).distinguish();  return b; } }.
+module MuPRF_Exp_Ideal (A : MuPRF_Adv) = { proc main() : bool = { var b:bool; MuPRF_Ideal.init(); b <@ A(MuPRF_Ideal).distinguish(); return b; } }.
+
+op q_e : int.
+axiom q_e_ge0 : 0 <= q_e.
+
+module type MuSIV_O = {
+  proc enc(u:nonce12 * ad, m:msg) : ctxt * tag16
+  proc dec(u:nonce12 * ad, c:ctxt, ts:tag16) : msg option
+}.
+module type MuSIV_Adv (O : MuSIV_O) = { proc distinguish() : bool }.
+module MuSIV_Real = {
+  var ks : (nonce12 * ad, key32) fmap
+  proc init() : unit = { ks <- empty; }
+  proc getk(u:nonce12 * ad) : key32 = {
+    var k : key32;
+    if (u \notin ks) { k <$ dkey; ks.[u] <- k; } else { k <- oget ks.[u]; }
+    return k;
+  }
+  proc enc(u:nonce12 * ad, m:msg) : ctxt * tag16 = { var k:key32; k <@ getk(u); return gcm_siv_enc k u.`1 m; }
+  proc dec(u:nonce12 * ad, c:ctxt, ts:tag16) : msg option = { var k:key32; k <@ getk(u); return gcm_siv_dec k u.`1 (c,ts); }
+}.
+module MuSIV_Ideal = {
+  var e : (nonce12 * ad * msg, ctxt * tag16) fmap
+  var d : (nonce12 * ad * ctxt * tag16, msg) fmap
+  var seen : (nonce12 * ad * tag16) fset
+  var bad_siv_coll : bool
+  var qe : int
+  proc init() : unit = { e <- empty; d <- empty; seen <- fset0; bad_siv_coll <- false; qe <- 0; }
+  proc enc(u:nonce12 * ad, m:msg) : ctxt * tag16 = {
+    var c:ctxt; var ts:tag16;
+    if ((u.`1, u.`2, m) \notin e) {
+      c <$ dctxt (mlen m); ts <$ dtag16;
+      if (qe < q_e) {
+        if ((u.`1, u.`2, ts) \in seen) { bad_siv_coll <- true; }
+        seen <- seen `|` fset1 (u.`1, u.`2, ts);
+        qe <- qe + 1;
+      }
+      e.[(u.`1, u.`2, m)] <- (c, ts); d.[(u.`1, u.`2, c, ts)] <- m;
+    } else { (c, ts) <- oget e.[(u.`1, u.`2, m)]; }
+    return (c, ts);
+  }
+  proc dec(u:nonce12 * ad, c:ctxt, ts:tag16) : msg option = { return d.[(u.`1, u.`2, c, ts)]; }
+}.
+module MuSIV_Exp_Real  (A : MuSIV_Adv) = { proc main() : bool = { var b:bool; MuSIV_Real.init();  b <@ A(MuSIV_Real).distinguish();  return b; } }.
+module MuSIV_Exp_Ideal (A : MuSIV_Adv) = { proc main() : bool = { var b:bool; MuSIV_Ideal.init(); b <@ A(MuSIV_Ideal).distinguish(); return b; } }.
+
+(* ===== 3. Real Scheme G0_Real & Lockstep Reductions Red_HTE .. Red_CMT ===== *)
+module G0_Real = {
+  var k_eff : key32
+  proc init() : unit = { k_eff <$ dkey; }
+  proc enc(n:nonce12, a:ad, m:msg) : ctxt * tag16 * key32 = {
+    var l, lp, p, t : key32; var c : ctxt; var ts : tag16;
+    l <- prf_sha2 k_eff (enc_hte d_hte n a);
+    lp <- prf_sha2 l (enc_rtcl d_l n); (c, ts) <- gcm_siv_enc lp n m;
+    p <- prf_sha2 l (enc_rtcp d_p n);  t <- prf_sha2 p (enc_cmt d_cmt ts);
+    return (c, ts, t);
+  }
+  proc dec(n:nonce12, a:ad, ct:ctxt * tag16 * key32) : msg option = {
+    var l, lp, p, t : key32; var c : ctxt; var ts : tag16; var r : msg option;
+    (c, ts, t) <- ct; l <- prf_sha2 k_eff (enc_hte d_hte n a); p <- prf_sha2 l (enc_rtcp d_p n);
+    if (t = prf_sha2 p (enc_cmt d_cmt ts)) { lp <- prf_sha2 l (enc_rtcl d_l n); r <- gcm_siv_dec lp n (c, ts); }
+    else { r <- None; }
+    return r;
+  }
+}.
+module MRAE_Exp_Real (D : MRAE_Adv) = { proc main() : bool = { var b:bool; G0_Real.init(); b <@ D(G0_Real).distinguish(); return b; } }.
+
+module Red_HTE (O : PRF_O) : MRAE_Oracles = {
+  proc enc(n:nonce12, a:ad, m:msg) : ctxt * tag16 * key32 = {
+    var l, lp, p, t : key32; var c : ctxt; var ts : tag16;
+    l <@ O.f(enc_hte d_hte n a);
+    lp <- prf_sha2 l (enc_rtcl d_l n); (c, ts) <- gcm_siv_enc lp n m;
+    p <- prf_sha2 l (enc_rtcp d_p n);  t <- prf_sha2 p (enc_cmt d_cmt ts);
+    return (c, ts, t);
+  }
+  proc dec(n:nonce12, a:ad, ct:ctxt * tag16 * key32) : msg option = {
+    var l, lp, p, t : key32; var c : ctxt; var ts : tag16; var r : msg option;
+    (c, ts, t) <- ct; l <@ O.f(enc_hte d_hte n a); p <- prf_sha2 l (enc_rtcp d_p n);
+    if (t = prf_sha2 p (enc_cmt d_cmt ts)) { lp <- prf_sha2 l (enc_rtcl d_l n); r <- gcm_siv_dec lp n (c, ts); }
+    else { r <- None; }
+    return r;
+  }
+}.
+module Red_HTE_Adv (D : MRAE_Adv) (O : PRF_O) = {
+  proc distinguish() : bool = { var b:bool; b <@ D(Red_HTE(O)).distinguish(); return b; }
+}.
+
+module Red_RTC (O : MuPRF_O) : MRAE_Oracles = {
+  proc enc(n:nonce12, a:ad, m:msg) : ctxt * tag16 * key32 = {
+    var lp, p, t : key32; var c : ctxt; var ts : tag16;
+    lp <@ O.f((n,a), enc_rtcl d_l n); (c, ts) <- gcm_siv_enc lp n m;
+    p <@ O.f((n,a), enc_rtcp d_p n);  t <- prf_sha2 p (enc_cmt d_cmt ts);
+    return (c, ts, t);
+  }
+  proc dec(n:nonce12, a:ad, ct:ctxt * tag16 * key32) : msg option = {
+    var lp, p, t : key32; var c : ctxt; var ts : tag16; var r : msg option;
+    (c, ts, t) <- ct; p <@ O.f((n,a), enc_rtcp d_p n);
+    if (t = prf_sha2 p (enc_cmt d_cmt ts)) { lp <@ O.f((n,a), enc_rtcl d_l n); r <- gcm_siv_dec lp n (c, ts); }
+    else { r <- None; }
+    return r;
+  }
+}.
+module Red_RTC_Adv (D : MRAE_Adv) (O : MuPRF_O) = {
+  proc distinguish() : bool = { var b:bool; b <@ D(Red_RTC(O)).distinguish(); return b; }
+}.
+
+module Red_SIV (O : MuSIV_O) = {
+  var fp : (nonce12 * ad, key32) fmap
+  proc init_fp() : unit = { fp <- empty; }
+  proc getp(n:nonce12, a:ad) : key32 = {
+    var p : key32;
+    if ((n,a) \notin fp) { p <$ dkey; fp.[(n,a)] <- p; } else { p <- oget fp.[(n,a)]; }
+    return p;
+  }
+  proc enc(n:nonce12, a:ad, m:msg) : ctxt * tag16 * key32 = {
+    var p, t : key32; var c : ctxt; var ts : tag16;
+    (c, ts) <@ O.enc((n,a), m); p <@ getp(n,a); t <- prf_sha2 p (enc_cmt d_cmt ts); return (c, ts, t);
+  }
+  proc dec(n:nonce12, a:ad, ct:ctxt * tag16 * key32) : msg option = {
+    var p, t : key32; var c : ctxt; var ts : tag16; var r : msg option;
+    (c, ts, t) <- ct; p <@ getp(n,a);
+    if (t = prf_sha2 p (enc_cmt d_cmt ts)) { r <@ O.dec((n,a), c, ts); } else { r <- None; }
+    return r;
+  }
+}.
+module Red_SIV_Adv (D : MRAE_Adv) (O : MuSIV_O) = {
+  proc distinguish() : bool = { var b:bool; Red_SIV(O).init_fp(); b <@ D(Red_SIV(O)).distinguish(); return b; }
+}.
+
+module Red_CMT (O : MuPRF_O) : MRAE_Oracles = {
+  proc enc(n:nonce12, a:ad, m:msg) : ctxt * tag16 * key32 = {
+    var t : key32; var c : ctxt; var ts : tag16;
+    (c, ts) <@ MuSIV_Ideal.enc((n,a), m); t <@ O.f((n,a), enc_cmt d_cmt ts); return (c, ts, t);
+  }
+  proc dec(n:nonce12, a:ad, ct:ctxt * tag16 * key32) : msg option = {
+    var t, e : key32; var c : ctxt; var ts : tag16; var r : msg option;
+    (c, ts, t) <- ct; e <@ O.f((n,a), enc_cmt d_cmt ts);
+    if (t = e) { r <@ MuSIV_Ideal.dec((n,a), c, ts); } else { r <- None; }
+    return r;
+  }
+}.
+module Red_CMT_Adv (D : MRAE_Adv) (O : MuPRF_O) = {
+  proc distinguish() : bool = { var b:bool; MuSIV_Ideal.init(); b <@ D(Red_CMT(O)).distinguish(); return b; }
+}.
+module MRAE_Exp_Ideal (D : MRAE_Adv) = {
+  proc main() : bool = { var b:bool; MuPRF_Ideal.init(); MuSIV_Ideal.init(); b <@ D(Red_CMT(MuPRF_Ideal)).distinguish(); return b; }
+}.
+
+(* ===== 4. Self-Contained Finite Sum Helper + MRAE Bridges & FEL Birthday Bound ===== *)
+lemma sum_k_div_N (q : int) :
+  0 <= q => bigi predT (fun k => k%r / N_TAG%r) 0 q = (q * (q - 1))%r / (2 * N_TAG)%r.
+proof.
+  elim/intind: q => [|q hq ih].
+  + by rewrite range_geq // big_nil /#.
+  + rewrite rangeSr // big_rcons /predT /= ih; smt(N_TAG_pos).
+qed.
+
+section MRAE_Proof.
+  declare module D <: MRAE_Adv{-G0_Real, -PRF_Real, -PRF_Ideal, -MuPRF_Real, -MuPRF_Ideal, -MuSIV_Real, -MuSIV_Ideal, -Red_SIV}.
+
+  lemma Hop0_Real &m :
+    Pr[MRAE_Exp_Real(D).main() @ &m : res] = Pr[PRF_Exp_Real(Red_HTE_Adv(D)).main() @ &m : res].
+  proof.
+    byequiv => //; proc; inline *; wp; call (_: G0_Real.k_eff{1} = PRF_Real.k{2});
+    [ proc; inline *; auto | proc; inline *; auto | auto ].
+  qed.
+
+  lemma Bridge_G1 &m :
+    Pr[PRF_Exp_Ideal(Red_HTE_Adv(D)).main() @ &m : res] = Pr[MuPRF_Exp_Real(Red_RTC_Adv(D)).main() @ &m : res].
+  proof.
+    byequiv => //; proc; inline *; wp.
+    call (_: forall n a, PRF_Ideal.m{1}.[enc_hte d_hte n a] = MuPRF_Real.ks{2}.[(n,a)]).
+- proc.
+      seq 2 1 : (={n,a,m} /\ lp{1} = lp{2} /\
+        (forall n0 a0, PRF_Ideal.m{1}.[enc_hte d_hte n0 a0] = MuPRF_Real.ks{2}.[(n0,a0)]) /\
+        (n{2},a{2}) \in MuPRF_Real.ks{2} /\ MuPRF_Real.ks{2}.[(n{2},a{2})] = Some l{1}).
+      + inline *; wp; if; [ smt(mem_dom)
+        | auto => /> &1 &2 h hnot y _; smt(enc_hte_inj get_setE mem_dom)
+        | auto => /> &1 &2 h hin; smt(mem_dom) ].
+      + inline *; wp; rcondf{2} 3; [ auto => /> &2 hin; smt() | auto => /> &1 &2 h hin hget; smt() ].
+- proc.
+      seq 3 2 : (={n,a,c,ts,t} /\ p{1} = p{2} /\
+        (forall n0 a0, PRF_Ideal.m{1}.[enc_hte d_hte n0 a0] = MuPRF_Real.ks{2}.[(n0,a0)]) /\
+        (n{2},a{2}) \in MuPRF_Real.ks{2} /\ MuPRF_Real.ks{2}.[(n{2},a{2})] = Some l{1}).
+      + inline *; wp; if; [ smt(mem_dom)
+        | auto => /> &1 &2 h hnot y _; smt(enc_hte_inj get_setE mem_dom)
+        | auto => /> &1 &2 h hin; smt(mem_dom) ].
+      + if; [ smt()
+        | inline *; wp; rcondf{2} 3; [ auto => /> &2 hin; smt() | auto => /> &1 &2 h hin hget; smt() ]
+        | auto ].
+- auto => />; smt(emptyE).
+  qed.
+
+  lemma Bridge_G2 &m :
+    Pr[MuPRF_Exp_Ideal(Red_RTC_Adv(D)).main() @ &m : res] = Pr[MuSIV_Exp_Real(Red_SIV_Adv(D)).main() @ &m : res].
+  proof.
+    byequiv => //; proc; inline *; wp.
+    call (_: (forall n a, MuPRF_Ideal.m{1}.[(n,a,enc_rtcl d_l n)] = MuSIV_Real.ks{2}.[(n,a)]) /\
+             (forall n a, MuPRF_Ideal.m{1}.[(n,a,enc_rtcp d_p n)] = Red_SIV.fp{2}.[(n,a)])).
+- proc.
+      seq 2 1 : (={n,a,m,c,ts} /\
+        (forall n0 a0, MuPRF_Ideal.m{1}.[(n0,a0,enc_rtcl d_l n0)] = MuSIV_Real.ks{2}.[(n0,a0)]) /\
+        (forall n0 a0, MuPRF_Ideal.m{1}.[(n0,a0,enc_rtcp d_p n0)] = Red_SIV.fp{2}.[(n0,a0)])).
+      + inline *; wp; if; [ smt(mem_dom)
+        | auto => /> &1 &2 h1 h2 hnot y _; smt(enc_rtcp_rtcl_disj get_setE mem_dom)
+        | auto => /> &1 &2 h1 h2 hin; smt(mem_dom) ].
+      + inline *; wp; if; [ smt(mem_dom)
+        | auto => /> &1 &2 h1 h2 hnot y _; smt(enc_rtcp_rtcl_disj get_setE mem_dom)
+        | auto => /> &1 &2 h1 h2 hin; smt(mem_dom) ].
+- proc.
+      seq 2 2 : (={n,a,c,ts,t,p} /\
+        (forall n0 a0, MuPRF_Ideal.m{1}.[(n0,a0,enc_rtcl d_l n0)] = MuSIV_Real.ks{2}.[(n0,a0)]) /\
+        (forall n0 a0, MuPRF_Ideal.m{1}.[(n0,a0,enc_rtcp d_p n0)] = Red_SIV.fp{2}.[(n0,a0)])).
+      + inline *; wp; if; [ smt(mem_dom)
+        | auto => /> &1 &2 h1 h2 hnot y _; smt(enc_rtcp_rtcl_disj get_setE mem_dom)
+        | auto => /> &1 &2 h1 h2 hin; smt(mem_dom) ].
+      + if; [ smt()
+        | inline *; wp; if; [ smt(mem_dom)
+          | auto => /> &1 &2 h1 h2 hnot y _; smt(enc_rtcp_rtcl_disj get_setE mem_dom)
+          | auto => /> &1 &2 h1 h2 hin; smt(mem_dom) ]
+        | auto ].
+- auto => />; smt(emptyE).
+  qed.
+
+  lemma Bridge_G3 &m :
+    Pr[MuSIV_Exp_Ideal(Red_SIV_Adv(D)).main() @ &m : res] = Pr[MuPRF_Exp_Real(Red_CMT_Adv(D)).main() @ &m : res].
+  proof.
+    byequiv => //; proc; inline *; wp.
+    call (_: ={glob MuSIV_Ideal} /\ Red_SIV.fp{1} = MuPRF_Real.ks{2}).
+- proc.
+      seq 1 1 : (={n,a,m,c,ts,glob MuSIV_Ideal} /\ Red_SIV.fp{1} = MuPRF_Real.ks{2}).
+      + inline *; if; [ smt() | wp; do 2! rnd; auto => /> | auto ].
+      + inline *; wp; if; [ smt() | auto => /> | auto => /> ].
+- proc.
+      seq 2 2 : (={n,a,c,ts,t,glob MuSIV_Ideal} /\ Red_SIV.fp{1} = MuPRF_Real.ks{2} /\
+                 prf_sha2 p{1} (enc_cmt d_cmt ts{1}) = e{2}).
+      + inline *; wp; if; [ smt() | auto => /> | auto => /> ].
+      + if; [ smt() | inline *; auto => /> | auto ].
+- auto => />.
+  qed.
+
+  lemma Bridge_G4 &m :
+    Pr[MuPRF_Exp_Ideal(Red_CMT_Adv(D)).main() @ &m : res] = Pr[MRAE_Exp_Ideal(D).main() @ &m : res].
+  proof.
+    byequiv => //; proc; inline *; wp;
+    call (_: ={glob MuPRF_Ideal, glob MuSIV_Ideal}); [ proc; inline *; sim | proc; inline *; sim | auto ].
+  qed.
+
+  lemma MRAE_Security_Bound &m :
+    `| Pr[MRAE_Exp_Real(D).main() @ &m : res] - Pr[MRAE_Exp_Ideal(D).main() @ &m : res] |
+    <= `| Pr[PRF_Exp_Real(Red_HTE_Adv(D)).main() @ &m : res] - Pr[PRF_Exp_Ideal(Red_HTE_Adv(D)).main() @ &m : res] |
+     + `| Pr[MuPRF_Exp_Real(Red_RTC_Adv(D)).main() @ &m : res] - Pr[MuPRF_Exp_Ideal(Red_RTC_Adv(D)).main() @ &m : res] |
+     + `| Pr[MuSIV_Exp_Real(Red_SIV_Adv(D)).main() @ &m : res] - Pr[MuSIV_Exp_Ideal(Red_SIV_Adv(D)).main() @ &m : res] |
+     + `| Pr[MuPRF_Exp_Real(Red_CMT_Adv(D)).main() @ &m : res] - Pr[MuPRF_Exp_Ideal(Red_CMT_Adv(D)).main() @ &m : res] |.
+  proof.
+    rewrite (Hop0_Real &m) -(Bridge_G4 &m) (Bridge_G1 &m) (Bridge_G2 &m) (Bridge_G3 &m); smt(ler_dist_add).
+  qed.
+
+  lemma Bad_SIV_Coll_Bound &m :
+    Pr[MRAE_Exp_Ideal(D).main() @ &m : MuSIV_Ideal.bad_siv_coll] <= (q_e * (q_e - 1))%r / (2 * N_TAG)%r.
+  proof.
+    have Hfel : Pr[MRAE_Exp_Ideal(D).main() @ &m : MuSIV_Ideal.bad_siv_coll] <=
+                bigi predT (fun k => k%r / N_TAG%r) 0 q_e.
+- fel 2 MuSIV_Ideal.qe (fun k => k%r / N_TAG%r) q_e MuSIV_Ideal.bad_siv_coll
+        [Red_CMT(MuPRF_Ideal).enc : ((n, a, m) \notin MuSIV_Ideal.e /\ MuSIV_Ideal.qe < q_e)]
+        (card MuSIV_Ideal.seen <= MuSIV_Ideal.qe /\ 0 <= MuSIV_Ideal.qe).
+      + auto.
+      + move=> c hc; smt(N_TAG_pos).
+      + inline *; auto => />; smt(fcards0).
+      + proc; inline *; sp; rcondt 1; [ auto | ].
+        seq 1 : (card MuSIV_Ideal.seen <= MuSIV_Ideal.qe /\ 0 <= MuSIV_Ideal.qe /\
+                 MuSIV_Ideal.qe = c /\ !MuSIV_Ideal.bad_siv_coll /\ MuSIV_Ideal.qe < q_e);
+        [ auto | rnd (fun ts => (n, a, ts) \in MuSIV_Ideal.seen); auto => /> &hr hcard hge _ hqe ].
+- have Hsub : forall ts, ((n{hr}, a{hr}, ts) \in MuSIV_Ideal.seen{hr}) =>
+            ts \in image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr} by smt(imageP).
+          have Hle1 : mu dtag16 (fun ts => (n{hr}, a{hr}, ts) \in MuSIV_Ideal.seen{hr}) <=
+            mu dtag16 (mem (image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr})) by smt(mu_sub).
+          have Hle2 : mu dtag16 (mem (image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr})) <=
+            (card (image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr}))%r / N_TAG%r
+            by smt(dtag16_uni mu_mem_le_size N_TAG_pos).
+          have Hle3 : card (image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr}) <=
+            card MuSIV_Ideal.seen{hr} by smt(card_image_le).
+          smt(N_TAG_pos).
+      + move=> c; proc; inline *; sp; rcondt 1; [ auto | auto => />; smt(fcardU fcard1) ].
+      + move=> b c; proc; inline *; sp; if; [ rcondf 3; [ auto | auto ] | auto ].
+    by rewrite (sum_k_div_N q_e q_e_ge0) in Hfel.
+  qed.
+end section MRAE_Proof.
