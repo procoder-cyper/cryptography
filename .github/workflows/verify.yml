@@ -8,108 +8,46 @@ on:
 
 jobs:
   tamarin:
+    name: Tamarin Symbolic Verification
     runs-on: ubuntu-latest
-    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Tamarin Prover
-        shell: bash
-        env:
-          MAUDE_LIB: /opt/maude
+      - name: Install Tamarin Prover
         run: |
-          SPTHY=$(find . -maxdepth 4 -name 'CW_TKDF_v35_MPCS.spthy' | head -n 1)
-          if [ -z "$SPTHY" ]; then
-            echo "ERROR: CW_TKDF_v35_MPCS.spthy not found."
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install tamarin-prover/tap/tamarin-prover
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Run Tamarin Prover
+        run: |
+          tamarin-prover --version
+          tamarin-prover --prove proofs/tamarin/v43_protocol.spthy | tee tamarin.log
+          grep -q "verified" tamarin.log
+          if grep -q "falsified" tamarin.log; then
+            echo "ERROR: A Tamarin lemma was falsified!"
             exit 1
           fi
-          cd "$(dirname "$SPTHY")"
-          set +e
-          timeout 180s tamarin-prover --prove +RTS -N2 -RTS CW_TKDF_v35_MPCS.spthy > "$GITHUB_WORKSPACE/log_1_tamarin.txt" 2>&1
-          RC=$?
-          cat "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-          if [ "$RC" -ne 0 ]; then
-            echo "" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-            echo "=== Full --prove exited $RC; running per-lemma 30s diagnostic ===" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-            LEMMAS=$(grep -E '^lemma ' CW_TKDF_v35_MPCS.spthy | awk '{print $2}' | sed 's/[:\[].*//')
-            for L in $LEMMAS; do
-              echo "--- Lemma: $L ---" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-              timeout 30s tamarin-prover --prove="$L" +RTS -N2 -RTS CW_TKDF_v35_MPCS.spthy 2>&1 \
-                | grep -E "(verified|falsified|analysis incomplete|ERROR|warning:)" \
-                | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-              echo "exit=${PIPESTATUS[0]}" | tee -a "$GITHUB_WORKSPACE/log_1_tamarin.txt"
-            done
-            exit "$RC"
-          fi
-
-      - name: Upload Tamarin log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tamarin-log
-          path: log_1_tamarin.txt
 
   easycrypt:
+    name: EasyCrypt Computational Proofs
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    container:
+      image: ghcr.io/easycrypt/ec-test-box:r2026.06
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Run EasyCrypt
-        shell: sh
         run: |
-          set +e
-          OPAM_DIR=$(find /home /root /opt -maxdepth 3 -name ".opam" -type d 2>/dev/null | head -n 1)
-          if [ -n "$OPAM_DIR" ]; then
-            export HOME="$(dirname "$OPAM_DIR")"
-            export OPAMROOT="$OPAM_DIR"
-            export OPAMROOTISOK=1
-            eval "$(opam env --root="$OPAMROOT" --set-root 2>/dev/null)"
-          fi
           if ! command -v easycrypt >/dev/null 2>&1; then
-            EC_BIN=$(find / -maxdepth 6 -name "easycrypt" -type f -executable 2>/dev/null | head -n 1)
-            if [ -n "$EC_BIN" ]; then
-              export PATH="$(dirname "$EC_BIN"):$PATH"
+            if [ -d /home/charlie/.opam ]; then
+              eval "$(opam env --root=/home/charlie/.opam --switch=easycrypt 2>/dev/null || opam env --root=/home/charlie/.opam --set-root)"
+            else
+              eval "$(opam env)"
             fi
           fi
-          EC_FILE=$(find . -maxdepth 4 -name 'HtE_SIV_CMT.ec' 2>/dev/null | head -n 1)
-          if [ -z "$EC_FILE" ]; then
-            echo "ERROR: HtE_SIV_CMT.ec not found."
-            exit 1
-          fi
-          cd "$(dirname "$EC_FILE")"
-          {
-            echo "--- easycrypt config ---"
-            easycrypt config
-            echo "--- Compiling HtE_SIV_CMT.ec ---"
-            easycrypt compile HtE_SIV_CMT.ec
-            RC1=$?
-            echo "HtE_SIV_CMT.ec exit=$RC1"
-            if [ "$RC1" -ne 0 ]; then
-              echo "--- HtE_SIV_CMT.ec llm -lastgoals ---"
-              easycrypt llm -lastgoals HtE_SIV_CMT.ec
-            fi
-            echo "--- Compiling CW_HPRF_Sel.ec ---"
-            easycrypt compile CW_HPRF_Sel.ec
-            RC2=$?
-            echo "CW_HPRF_Sel.ec exit=$RC2"
-            if [ "$RC2" -ne 0 ]; then
-              echo "--- CW_HPRF_Sel.ec llm -lastgoals ---"
-              easycrypt llm -lastgoals CW_HPRF_Sel.ec
-            fi
-            echo "$RC1 $RC2" > /tmp/ec_rc
-          } > "$GITHUB_WORKSPACE/log_2_easycrypt.txt" 2>&1
-          cat "$GITHUB_WORKSPACE/log_2_easycrypt.txt"
-          read RC1 RC2 < /tmp/ec_rc
-          if [ "${RC1:-1}" -ne 0 ] || [ "${RC2:-1}" -ne 0 ]; then
-            exit 1
-          fi
-
-      - name: Upload EasyCrypt log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: easycrypt-log
-          path: log_2_easycrypt.txt
+          easycrypt --version
+          easycrypt -I proofs/easycrypt proofs/easycrypt/CW_HPRF_Sel.ec
+          easycrypt -I proofs/easycrypt proofs/easycrypt/HtE_SIV_CMT.ec
