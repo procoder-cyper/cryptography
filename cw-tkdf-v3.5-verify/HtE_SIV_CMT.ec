@@ -1,5 +1,5 @@
 require import AllCore SmtMap Distr Real FSet StdRing StdBigop StdOrder FelTactic.
-import Bigreal BRA RealOrder.
+import Bigreal BRA RealOrder RField.
 
 type key32, nonce12, ad, msg, ctxt, tag16, dom, bits.
 op dkey : key32 distr.
@@ -90,14 +90,14 @@ section CMT4_Proof.
     Pr[CMT4_Exp(A).main() @ &m : res] <= Pr[Red_CMT4_Hedge(A).run_sha2() @ &m : is_coll prf_sha2 res.`1 res.`2].
   proof.
     byequiv (_: ={glob A} ==> res{1} => is_coll prf_sha2 res{2}.`1 res{2}.`2) => //; proc; inline *; wp; call (_: true);
-    skip => /> [[k1 n1 a1 m1] [k2 n2 a2 m2] [c ts t1 t2]];
+    skip => /> &1 &2 _ [[k1 n1 a1 m1] [k2 n2 a2 m2] [c ts t1 t2]];
     rewrite /cmt4_win /hedge_dec /is_coll /hedge_t1 /hedge_p1 /hedge_l1 /=; smt(enc_hte_inj enc_rtcp_inj).
   qed.
   lemma CMT4_Hedge_KMAC &m :
     Pr[CMT4_Exp(A).main() @ &m : res] <= Pr[Red_CMT4_Hedge(A).run_kmac() @ &m : is_coll prf_kmac res.`1 res.`2].
   proof.
     byequiv (_: ={glob A} ==> res{1} => is_coll prf_kmac res{2}.`1 res{2}.`2) => //; proc; inline *; wp; call (_: true);
-    skip => /> [[k1 n1 a1 m1] [k2 n2 a2 m2] [c ts t1 t2]];
+    skip => /> &1 &2 _ [[k1 n1 a1 m1] [k2 n2 a2 m2] [c ts t1 t2]];
     rewrite /cmt4_win /hedge_dec /is_coll /hedge_t2 /hedge_p2 /hedge_l2 /=; smt(enc_hte_inj enc_rtcp_inj).
   qed.
 end section CMT4_Proof.
@@ -297,13 +297,33 @@ module MRAE_Exp_Ideal (D : MRAE_Adv) = {
   proc main() : bool = { var b:bool; MuPRF_Ideal.init(); MuSIV_Ideal.init(); b <@ D(Red_CMT(MuPRF_Ideal)).distinguish(); return b; }
 }.
 
-(* ===== 4. Self-Contained Finite Sum Helper + MRAE Bridges & FEL Birthday Bound ===== *)
+(* ===== 4. Finite Sum & Tag-Collision Helpers + MRAE Bridges & FEL Birthday Bound ===== *)
 lemma sum_k_div_N (q : int) :
   0 <= q => bigi predT (fun k => k%r / N_TAG%r) 0 q = (q * (q - 1))%r / (2 * N_TAG)%r.
 proof.
   elim/intind: q => [|q hq ih].
-  + by rewrite range_geq // big_nil /#.
-  + rewrite rangeSr // big_rcons /predT /= ih; smt(N_TAG_pos).
+  + by rewrite /bigi range_geq // big_nil /#.
+  + rewrite /bigi rangeSr // big_rcons /predT /= -/bigi ih.
+    rewrite !fromintM !fromintD !fromintB /=; field; smt(N_TAG_pos).
+qed.
+
+lemma mu_seen_le (s : (nonce12 * ad * tag16) fset) (n : nonce12) (a : ad) :
+  mu dtag16 (fun ts => (n, a, ts) \in s) <= (card s)%r / N_TAG%r.
+proof.
+  elim/fset_ind: s => [|x s hnotin ih].
+  + rewrite fcards0 /= (mu_eq _ _ pred0) ?mu0; smt(in_fset0).
+  + rewrite fcardU1 hnotin /= fromintD.
+    have hsplit : mu dtag16 (fun ts => (n, a, ts) \in s `|` fset1 x) <=
+                  mu dtag16 (fun ts => (n, a, ts) \in s) +
+                  mu dtag16 (fun ts => (n, a, ts) = x).
+    + rewrite -(mu_or dtag16 (fun ts => (n, a, ts) \in s) (fun ts => (n, a, ts) = x)).
+      apply mu_sub => ts; smt(in_fsetU1).
+    have hpt : mu dtag16 (fun ts => (n, a, ts) = x) <= 1%r / N_TAG%r.
+    + case: (x.`1 = n /\ x.`2 = a) => [heq | hneq].
+      - have -> : (fun ts => (n, a, ts) = x) = pred1 x.`3 by apply fun_ext => ts; smt().
+        by rewrite dtag16_uni.
+      - rewrite (mu_eq _ _ pred0) ?mu0; smt(N_TAG_pos).
+    smt(N_TAG_pos).
 qed.
 
 section MRAE_Proof.
@@ -321,25 +341,25 @@ section MRAE_Proof.
   proof.
     byequiv => //; proc; inline *; wp.
     call (_: forall n a, PRF_Ideal.m{1}.[enc_hte d_hte n a] = MuPRF_Real.ks{2}.[(n,a)]).
-- proc.
+    - proc.
       seq 2 1 : (={n,a,m} /\ lp{1} = lp{2} /\
         (forall n0 a0, PRF_Ideal.m{1}.[enc_hte d_hte n0 a0] = MuPRF_Real.ks{2}.[(n0,a0)]) /\
         (n{2},a{2}) \in MuPRF_Real.ks{2} /\ MuPRF_Real.ks{2}.[(n{2},a{2})] = Some l{1}).
-      + inline *; wp; if; [ smt(mem_dom)
-        | auto => /> &1 &2 h hnot y _; smt(enc_hte_inj get_setE mem_dom)
-        | auto => /> &1 &2 h hin; smt(mem_dom) ].
-      + inline *; wp; rcondf{2} 3; [ auto => /> &2 hin; smt() | auto => /> &1 &2 h hin hget; smt() ].
-- proc.
+      + inline *; sp; wp; if; [ smt(@SmtMap)
+        | auto => /> &1 &2 h hnot y _; smt(@SmtMap enc_hte_inj)
+        | auto => /> &1 &2 h hin; smt(@SmtMap) ].
+      + inline *; wp; sp; rcondf{2} 1; [ auto => />; smt() | auto => />; smt() ].
+    - proc.
       seq 3 2 : (={n,a,c,ts,t} /\ p{1} = p{2} /\
         (forall n0 a0, PRF_Ideal.m{1}.[enc_hte d_hte n0 a0] = MuPRF_Real.ks{2}.[(n0,a0)]) /\
         (n{2},a{2}) \in MuPRF_Real.ks{2} /\ MuPRF_Real.ks{2}.[(n{2},a{2})] = Some l{1}).
-      + inline *; wp; if; [ smt(mem_dom)
-        | auto => /> &1 &2 h hnot y _; smt(enc_hte_inj get_setE mem_dom)
-        | auto => /> &1 &2 h hin; smt(mem_dom) ].
+      + inline *; sp; wp; if; [ smt(@SmtMap)
+        | auto => /> &1 &2 h hnot y _; smt(@SmtMap enc_hte_inj)
+        | auto => /> &1 &2 h hin; smt(@SmtMap) ].
       + if; [ smt()
-        | inline *; wp; rcondf{2} 3; [ auto => /> &2 hin; smt() | auto => /> &1 &2 h hin hget; smt() ]
+        | inline *; wp; sp; rcondf{2} 1; [ auto => />; smt() | auto => />; smt() ]
         | auto ].
-- auto => />; smt(emptyE).
+    - auto => />; smt(@SmtMap).
   qed.
 
   lemma Bridge_G2 &m :
@@ -348,29 +368,29 @@ section MRAE_Proof.
     byequiv => //; proc; inline *; wp.
     call (_: (forall n a, MuPRF_Ideal.m{1}.[(n,a,enc_rtcl d_l n)] = MuSIV_Real.ks{2}.[(n,a)]) /\
              (forall n a, MuPRF_Ideal.m{1}.[(n,a,enc_rtcp d_p n)] = Red_SIV.fp{2}.[(n,a)])).
-- proc.
+    - proc.
       seq 2 1 : (={n,a,m,c,ts} /\
         (forall n0 a0, MuPRF_Ideal.m{1}.[(n0,a0,enc_rtcl d_l n0)] = MuSIV_Real.ks{2}.[(n0,a0)]) /\
         (forall n0 a0, MuPRF_Ideal.m{1}.[(n0,a0,enc_rtcp d_p n0)] = Red_SIV.fp{2}.[(n0,a0)])).
-      + inline *; wp; if; [ smt(mem_dom)
-        | auto => /> &1 &2 h1 h2 hnot y _; smt(enc_rtcp_rtcl_disj get_setE mem_dom)
-        | auto => /> &1 &2 h1 h2 hin; smt(mem_dom) ].
-      + inline *; wp; if; [ smt(mem_dom)
-        | auto => /> &1 &2 h1 h2 hnot y _; smt(enc_rtcp_rtcl_disj get_setE mem_dom)
-        | auto => /> &1 &2 h1 h2 hin; smt(mem_dom) ].
-- proc.
+      + inline *; sp; wp; if; [ smt(@SmtMap)
+        | auto => /> &1 &2 h1 h2 hnot y _; smt(@SmtMap enc_rtcp_rtcl_disj)
+        | auto => /> &1 &2 h1 h2 hin; smt(@SmtMap) ].
+      + inline *; sp; wp; if; [ smt(@SmtMap)
+        | auto => /> &1 &2 h1 h2 hnot y _; smt(@SmtMap enc_rtcp_rtcl_disj)
+        | auto => /> &1 &2 h1 h2 hin; smt(@SmtMap) ].
+    - proc.
       seq 2 2 : (={n,a,c,ts,t,p} /\
         (forall n0 a0, MuPRF_Ideal.m{1}.[(n0,a0,enc_rtcl d_l n0)] = MuSIV_Real.ks{2}.[(n0,a0)]) /\
         (forall n0 a0, MuPRF_Ideal.m{1}.[(n0,a0,enc_rtcp d_p n0)] = Red_SIV.fp{2}.[(n0,a0)])).
-      + inline *; wp; if; [ smt(mem_dom)
-        | auto => /> &1 &2 h1 h2 hnot y _; smt(enc_rtcp_rtcl_disj get_setE mem_dom)
-        | auto => /> &1 &2 h1 h2 hin; smt(mem_dom) ].
+      + inline *; sp; wp; if; [ smt(@SmtMap)
+        | auto => /> &1 &2 h1 h2 hnot y _; smt(@SmtMap enc_rtcp_rtcl_disj)
+        | auto => /> &1 &2 h1 h2 hin; smt(@SmtMap) ].
       + if; [ smt()
-        | inline *; wp; if; [ smt(mem_dom)
-          | auto => /> &1 &2 h1 h2 hnot y _; smt(enc_rtcp_rtcl_disj get_setE mem_dom)
-          | auto => /> &1 &2 h1 h2 hin; smt(mem_dom) ]
+        | inline *; sp; wp; if; [ smt(@SmtMap)
+          | auto => /> &1 &2 h1 h2 hnot y _; smt(@SmtMap enc_rtcp_rtcl_disj)
+          | auto => /> &1 &2 h1 h2 hin; smt(@SmtMap) ]
         | auto ].
-- auto => />; smt(emptyE).
+    - auto => />; smt(@SmtMap).
   qed.
 
   lemma Bridge_G3 &m :
@@ -378,16 +398,16 @@ section MRAE_Proof.
   proof.
     byequiv => //; proc; inline *; wp.
     call (_: ={glob MuSIV_Ideal} /\ Red_SIV.fp{1} = MuPRF_Real.ks{2}).
-- proc.
+    - proc.
       seq 1 1 : (={n,a,m,c,ts,glob MuSIV_Ideal} /\ Red_SIV.fp{1} = MuPRF_Real.ks{2}).
-      + inline *; if; [ smt() | wp; do 2! rnd; auto => /> | auto ].
-      + inline *; wp; if; [ smt() | auto => /> | auto => /> ].
-- proc.
+      + inline *; sp; if; [ smt() | wp; do 2! rnd; auto => /> | auto ].
+      + inline *; sp; wp; if; [ smt() | auto => /> | auto => /> ].
+    - proc.
       seq 2 2 : (={n,a,c,ts,t,glob MuSIV_Ideal} /\ Red_SIV.fp{1} = MuPRF_Real.ks{2} /\
                  prf_sha2 p{1} (enc_cmt d_cmt ts{1}) = e{2}).
-      + inline *; wp; if; [ smt() | auto => /> | auto => /> ].
+      + inline *; sp; wp; if; [ smt() | auto => /> | auto => /> ].
       + if; [ smt() | inline *; auto => /> | auto ].
-- auto => />.
+    - auto => />.
   qed.
 
   lemma Bridge_G4 &m :
@@ -412,28 +432,36 @@ section MRAE_Proof.
   proof.
     have Hfel : Pr[MRAE_Exp_Ideal(D).main() @ &m : MuSIV_Ideal.bad_siv_coll] <=
                 bigi predT (fun k => k%r / N_TAG%r) 0 q_e.
-- fel 2 MuSIV_Ideal.qe (fun k => k%r / N_TAG%r) q_e MuSIV_Ideal.bad_siv_coll
+    - fel 2 MuSIV_Ideal.qe (fun k => k%r / N_TAG%r) q_e MuSIV_Ideal.bad_siv_coll
         [Red_CMT(MuPRF_Ideal).enc : ((n, a, m) \notin MuSIV_Ideal.e /\ MuSIV_Ideal.qe < q_e)]
         (card MuSIV_Ideal.seen <= MuSIV_Ideal.qe /\ 0 <= MuSIV_Ideal.qe).
-      + auto.
-      + move=> c hc; smt(N_TAG_pos).
+      + done.
       + inline *; auto => />; smt(fcards0).
-      + proc; inline *; sp; rcondt 1; [ auto | ].
-        seq 1 : (card MuSIV_Ideal.seen <= MuSIV_Ideal.qe /\ 0 <= MuSIV_Ideal.qe /\
-                 MuSIV_Ideal.qe = c /\ !MuSIV_Ideal.bad_siv_coll /\ MuSIV_Ideal.qe < q_e);
-        [ auto | rnd (fun ts => (n, a, ts) \in MuSIV_Ideal.seen); auto => /> &hr hcard hge _ hqe ].
-- have Hsub : forall ts, ((n{hr}, a{hr}, ts) \in MuSIV_Ideal.seen{hr}) =>
-            ts \in image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr} by smt(imageP).
-          have Hle1 : mu dtag16 (fun ts => (n{hr}, a{hr}, ts) \in MuSIV_Ideal.seen{hr}) <=
-            mu dtag16 (mem (image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr})) by smt(mu_sub).
-          have Hle2 : mu dtag16 (mem (image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr})) <=
-            (card (image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr}))%r / N_TAG%r
-            by smt(dtag16_uni mu_mem_le_size N_TAG_pos).
-          have Hle3 : card (image (fun (x:nonce12*ad*tag16) => x.`3) MuSIV_Ideal.seen{hr}) <=
-            card MuSIV_Ideal.seen{hr} by smt(card_image_le).
-          smt(N_TAG_pos).
-      + move=> c; proc; inline *; sp; rcondt 1; [ auto | auto => />; smt(fcardU fcard1) ].
-      + move=> b c; proc; inline *; sp; if; [ rcondf 3; [ auto | auto ] | auto ].
+      + move=> k; proc.
+        seq 1 : MuSIV_Ideal.bad_siv_coll (k%r / N_TAG%r) 1%r 1%r 0%r.
+        * call (_: true); skip; smt().
+        * inline MuSIV_Ideal.enc; sp; rcondt 1; [ auto | ].
+          rcondt 3; [ auto | ].
+          wp; rnd (fun ts => (u.`1, u.`2, ts) \in MuSIV_Ideal.seen); rnd; skip => /> &hr hcard _ _ _.
+          have := mu_seen_le MuSIV_Ideal.seen{hr} n{hr} a{hr}; smt(N_TAG_pos weight_d).
+        * hoare; call (_: !MuSIV_Ideal.bad_siv_coll ==> !MuSIV_Ideal.bad_siv_coll);
+          [ proc; if; auto | auto ].
+        * smt().
+      + move=> k; proc.
+        call (_: card MuSIV_Ideal.seen <= MuSIV_Ideal.qe /\ 0 <= MuSIV_Ideal.qe /\ MuSIV_Ideal.qe <= k + 1);
+        [ proc; if; auto | ].
+        inline MuSIV_Ideal.enc; sp; rcondt 1; [ auto | ].
+        rcondt 3; [ auto | auto => />; smt(fcardU1 fcard_ge0) ].
+      + move=> b k; proc.
+        call (_: card MuSIV_Ideal.seen <= MuSIV_Ideal.qe /\ 0 <= MuSIV_Ideal.qe /\
+                 MuSIV_Ideal.bad_siv_coll = b /\ MuSIV_Ideal.qe = k);
+        [ proc; if; auto | ].
+        inline MuSIV_Ideal.enc; sp; if; [ rcondf 3; [ auto | auto ] | auto ].
+      + move=> b k; proc.
+        if; [ call (_: true); auto | auto ];
+        call (_: card MuSIV_Ideal.seen <= MuSIV_Ideal.qe /\ 0 <= MuSIV_Ideal.qe /\
+                 MuSIV_Ideal.bad_siv_coll = b /\ MuSIV_Ideal.qe = k);
+        [ proc; if; auto | auto ].
     by rewrite (sum_k_div_N q_e q_e_ge0) in Hfel.
   qed.
 end section MRAE_Proof.
