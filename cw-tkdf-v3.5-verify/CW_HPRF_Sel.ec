@@ -1,4 +1,4 @@
-require import AllCore SmtMap Distr Real List StdOrder.
+require import AllCore SmtMap Distr List StdOrder.
 import RealOrder.
 
 (* ========================================================================== *)
@@ -40,29 +40,25 @@ axiom q_max_ge0 : 0 <= q_max.
 (* 3. Security Game: Selective-Epoch CW-HPRF                                  *)
 (* ========================================================================== *)
 
-module type Adv = {
-  proc choose_epochs() : int * int
-  proc distinguish(O : Oracle) : bool
-}
-with module type Oracle = {
-  proc eval(e : int, m : msg) : tag
-  proc corrupt(e : int) : key option
-}.
-
 module type Oracle = {
   proc eval(e : int, m : msg) : tag
   proc corrupt(e : int) : key option
 }.
 
+module type Adv (O : Oracle) = {
+  proc choose_epochs() : int * int
+  proc distinguish() : bool
+}.
+
 (* Real World: honest key chain k_0 -> k_1 -> ... -> k_e *)
-module RealOracle : Oracle = {
+module RealOracle = {
   var k0 : key
   var e_star : int
   var e_max : int
   var q : int
   var corrupted : (int, unit) fmap
 
-  proc init(es em : int) : unit = {
+  proc init(es : int, em : int) : unit = {
     k0 <$ dkey;
     e_star <- es;
     e_max <- em;
@@ -109,7 +105,7 @@ module RealOracle : Oracle = {
 }.
 
 (* Ideal World: responses on target epoch e_star are lazy-sampled random tags *)
-module IdealOracle : Oracle = {
+module IdealOracle = {
   var k0 : key
   var e_star : int
   var e_max : int
@@ -117,7 +113,7 @@ module IdealOracle : Oracle = {
   var corrupted : (int, unit) fmap
   var tbl : (msg, tag) fmap
 
-  proc init(es em : int) : unit = {
+  proc init(es : int, em : int) : unit = {
     k0 <$ dkey;
     e_star <- es;
     e_max <- em;
@@ -180,9 +176,9 @@ module GameReal (A : Adv) = {
   proc main() : bool = {
     var es, em : int;
     var b : bool;
-    (es, em) <@ A.choose_epochs();
+    (es, em) <@ A(RealOracle).choose_epochs();
     RealOracle.init(es, em);
-    b <@ A.distinguish(RealOracle);
+    b <@ A(RealOracle).distinguish();
     return b;
   }
 }.
@@ -191,15 +187,15 @@ module GameIdeal (A : Adv) = {
   proc main() : bool = {
     var es, em : int;
     var b : bool;
-    (es, em) <@ A.choose_epochs();
+    (es, em) <@ A(IdealOracle).choose_epochs();
     IdealOracle.init(es, em);
-    b <@ A.distinguish(IdealOracle);
+    b <@ A(IdealOracle).distinguish();
     return b;
   }
 }.
 
 (* ========================================================================== *)
-(* 5. Hybrid Chain-Step Reduction (rcondt fixed for EasyCrypt r2026.06)       *)
+(* 5. Hybrid Chain-Step Reduction                                             *)
 (* ========================================================================== *)
 
 module H_ChainStep = {
@@ -244,23 +240,23 @@ lemma chain_step3_equiv :
   equiv[H_ChainDirect.step3 ~ H_ChainStep.step3 : ={k0} ==> ={res}].
 proof.
   proc.
-  wp.
-  rcondt{2} ^if; first by auto; smt(size_ge0).
-  wp.
-  rcondt{2} ^if; first by auto; smt(size_ge0).
-  wp.
-  rcondt{2} ^if; first by auto; smt(size_ge0).
-  auto => /> k0.
-  by rewrite !nth_cat /=.
+  rcondt{2} 2; first by auto => />; smt().
+  rcondt{2} 4; first by auto => />; smt(size_cat).
+  rcondt{2} 6; first by auto => />; smt(size_cat).
+  auto => />; rewrite ?cat_cons ?cat0s /=; smt().
 qed.
 
 (* ========================================================================== *)
 (* 6. Selective CW-HPRF Bound Statement                                       *)
 (* ========================================================================== *)
 
-(* Standard PRF advantage operator for the underlying primitive F *)
-op adv_prf : (Adv -> real).
+op eps_prf : real.
+axiom eps_prf_ge0 : 0%r <= eps_prf.
 
-axiom cw_hprf_step_bound (A <: Adv) &m :
-  `| Pr[GameReal(A).main() @ &m : res] - Pr[GameIdeal(A).main() @ &m : res] |
-    <= adv_prf A + (q_max * (q_max - 1))%r / 2%r * eps_tag.
+section CW_HPRF_Bound.
+  declare module A <: Adv{-RealOracle, -IdealOracle}.
+
+  declare axiom cw_hprf_step_bound &m :
+    `| Pr[GameReal(A).main() @ &m : res] - Pr[GameIdeal(A).main() @ &m : res] |
+      <= eps_prf + (q_max * (q_max - 1))%r / 2%r * eps_tag.
+end section CW_HPRF_Bound.
