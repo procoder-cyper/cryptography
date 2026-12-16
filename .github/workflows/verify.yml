@@ -1,8 +1,9 @@
+# .github/workflows/verify.yml
 name: Formal Verification
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -17,18 +18,30 @@ jobs:
       - name: Install Tamarin Prover
         run: |
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap tamarin-prover/tap
+          brew trust tamarin-prover/tap
+          brew trust --formula tamarin-prover/tap/maude
           brew install tamarin-prover/tap/tamarin-prover
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
-      - name: Run Tamarin Prover
+      - name: Verify Tamarin models
+        shell: bash
         run: |
-          tamarin-prover --version
-          tamarin-prover --prove proofs/tamarin/v43_protocol.spthy | tee tamarin.log
-          grep -q "verified" tamarin.log
-          if grep -q "falsified" tamarin.log; then
-            echo "ERROR: A Tamarin lemma was falsified!"
+          set -euo pipefail
+          shopt -s globstar nullglob
+          files=(**/*.spthy)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No .spthy files found."
             exit 1
           fi
+          for f in "${files[@]}"; do
+            echo "=== Verifying $f ==="
+            tamarin-prover --prove "$f" | tee /tmp/tamarin.log
+            if grep -qE '(falsified|analysis incomplete)' /tmp/tamarin.log; then
+              echo "Verification failed for $f"
+              exit 1
+            fi
+          done
 
   easycrypt:
     name: EasyCrypt Computational Proofs
@@ -39,8 +52,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run EasyCrypt
+      - name: Verify EasyCrypt proofs
+        shell: bash
         run: |
+          set -euo pipefail
           if ! command -v easycrypt >/dev/null 2>&1; then
             if [ -d /home/charlie/.opam ]; then
               eval "$(opam env --root=/home/charlie/.opam --switch=easycrypt 2>/dev/null || opam env --root=/home/charlie/.opam --set-root)"
@@ -48,6 +63,13 @@ jobs:
               eval "$(opam env)"
             fi
           fi
-          easycrypt --version
-          easycrypt -I proofs/easycrypt proofs/easycrypt/CW_HPRF_Sel.ec
-          easycrypt -I proofs/easycrypt proofs/easycrypt/HtE_SIV_CMT.ec
+          shopt -s globstar nullglob
+          files=(**/*.ec)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No .ec files found."
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            echo "=== Verifying $f ==="
+            easycrypt llm -lastgoals -timeout 60 -I "$(dirname "$f")" "$f"
+          done
