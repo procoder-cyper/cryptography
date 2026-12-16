@@ -11,9 +11,10 @@ jobs:
   tamarin:
     name: Tamarin Symbolic Verification
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Tamarin Prover
         run: |
@@ -36,7 +37,10 @@ jobs:
           fi
           for f in "${files[@]}"; do
             echo "=== Verifying $f ==="
-            tamarin-prover --prove "$f" | tee /tmp/tamarin.log
+            if ! timeout 1500 tamarin-prover --prove "$f" | tee /tmp/tamarin.log; then
+              echo "Tamarin verification failed or timed out (1500s) for $f"
+              exit 1
+            fi
             if grep -qE '(falsified|analysis incomplete)' /tmp/tamarin.log; then
               echo "Verification failed for $f"
               exit 1
@@ -50,7 +54,7 @@ jobs:
       image: ghcr.io/easycrypt/ec-test-box:r2026.06
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify EasyCrypt proofs
         shell: bash
